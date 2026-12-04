@@ -1,0 +1,140 @@
+name: Verify libclang-cpp Symbol Compatibility
+
+on:
+  workflow_dispatch:
+    inputs:
+      std_release_url:
+        description: URL of the standard toolchain release or .tar.xz asset
+        required: true
+        type: string
+      cling_release_url:
+        description: URL of the Cling addon release or .tar.xz asset
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    env:
+      NDK_VERSION: 30.0.16248370
+      NDK_SHA1: 5107f898313790e449e87eee2183d9a20602dee9
+      NDK_HOME: ${{ github.workspace }}/android-ndk-r30
+      NDK_HOST: linux-x86_64
+
+    steps:
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xz-utils unzip wget curl jq ca-certificates
+
+      - name: Download Android NDK r30 for llvm-readelf
+        run: |
+          wget -q https://dl.google.com/android/repository/android-ndk-r30-linux.zip -O ndk.zip
+          echo "${NDK_SHA1}  ndk.zip" | sha1sum -c -
+          unzip -q ndk.zip
+          rm -f ndk.zip
+          test -x "${NDK_HOME}/toolchains/llvm/prebuilt/${NDK_HOST}/bin/llvm-readelf"
+
+      - name: Download release tarballs and extract libclang-cpp.so
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p work/std work/cling out
+
+          resolve_and_download_tarxz() {
+            local input_url="$1"
+            local dest_dir="$2"
+            local out_name="$3"
+            local download_url=""
+
+            if [[ "${input_url}" == *.tar.xz ]]; then
+              download_url="${input_url}"
+            elif [[ "${input_url}" =~ ^https://github\.com/([^/]+)/([^/]+)/releases/tag/([^/?#]+) ]]; then
+              local owner="${BASH_REMATCH[1]}"
+              local repo="${BASH_REMATCH[2]}"
+              local tag="${BASH_REMATCH[3]}"
+              download_url="$(
+                curl -fsSL \
+                  -H "Accept: application/vnd.github+json" \
+                  ${GH_TOKEN:+-H "Authorization: Bearer ${GH_TOKEN}"} \
+                  "https://api.github.com/repos/${owner}/${repo}/releases/tags/${tag}" \
+                  | jq -r '.assets[] | select(.name | endswith(".tar.xz")) | .browser_download_url' \
+                  | head -n 1
+              )"
+            else
+              echo "::error::Unsupported URL format: ${input_url}"
+              exit 1
+            fi
+
+            if [[ -z "${download_url}" ]]; then
+              echo "::error::Could not resolve a .tar.xz asset from URL: ${input_url}"
+              exit 1
+            fi
+
+            curl -fL \
+              ${GH_TOKEN:+-H "Authorization: Bearer ${GH_TOKEN}"} \
+              -o "${dest_dir}/${out_name}" \
+              "${download_url}"
+          }
+
+          resolve_and_download_tarxz "${{ inputs.std_release_url }}" "work/std" "std.tar.xz"
+          resolve_and_download_tarxz "${{ inputs.cling_release_url }}" "work/cling" "cling.tar.xz"
+
+          test -s work/std/std.tar.xz
+          test -s work/cling/cling.tar.xz
+
+          tar -xJf work/std/std.tar.xz -C out --transform='s|.*/|std-|' --wildcards '*libclang-cpp.so'
+          tar -xJf work/cling/cling.tar.xz -C out --transform='s|.*/|cling-|' --wildcards '*libclang-cpp.so'
+
+          test -s out/std-libclang-cpp.so
+          test -s out/cling-libclang-cpp.so
+
+      - name: Compare exported dynamic symbols
+        run: |
+          set -euo pipefail
+          READELF="${NDK_HOME}/toolchains/llvm/prebuilt/${NDK_HOST}/bin/llvm-readelf"
+
+          extract_exported_syms() {
+            local so_path="$1"
+            local out_file="$2"
+            "${READELF}" --dyn-syms -W "${so_path}" \
+              | awk '
+                  $5 ~ /^(FUNC|OBJECT|IFUNC)$/ &&
+                  $6 ~ /^(GLOBAL|WEAK)$/ &&
+                  $7 !~ /^(DEFAULT|PROTECTED)$/ { next }
+                  $5 ~ /^(FUNC|OBJECT|IFUNC)$/ &&
+                  $6 ~ /^(GLOBAL|WEAK)$/ &&
+                  $8 != "UND" &&
+                  NF >= 9 {
+                    name = $9
+                    sub(/@.*/, "", name)
+                    print $5 ":" name
+                  }
+                ' \
+              | sort -u > "${out_file}"
+          }
+
+          extract_exported_syms out/std-libclang-cpp.so out/std_syms.txt
+          extract_exported_syms out/cling-libclang-cpp.so out/cling_syms.txt
+
+          echo "Standard exported symbols: $(wc -l < out/std_syms.txt)"
+          echo "Cling exported symbols:    $(wc -l < out/cling_syms.txt)"
+
+          comm -23 out/std_syms.txt out/cling_syms.txt > out/missing_in_cling.txt
+          comm -13 out/std_syms.txt out/cling_syms.txt > out/extra_in_cling.txt
+
+          echo "--- Missing in Cling libclang-cpp.so ---"
+          cat out/missing_in_cling.txt
+
+          echo "--- Extra in Cling libclang-cpp.so ---"
+          head -n 50 out/extra_in_cling.txt
+          echo "Total extra symbols in Cling: $(wc -l < out/extra_in_cling.txt)"
+
+          if [[ -s out/missing_in_cling.txt ]]; then
+            echo "::error::Cling libclang-cpp.so is missing exported symbols present in standard libclang-cpp.so"
+            exit 1
+          fi
