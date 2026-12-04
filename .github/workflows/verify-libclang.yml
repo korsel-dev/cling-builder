@@ -104,16 +104,14 @@ jobs:
             local out_file="$2"
             "${READELF}" --dyn-syms -W "${so_path}" \
               | awk '
-                  $5 ~ /^(FUNC|OBJECT|IFUNC)$/ &&
-                  $6 ~ /^(GLOBAL|WEAK)$/ &&
-                  $7 !~ /^(DEFAULT|PROTECTED)$/ { next }
-                  $5 ~ /^(FUNC|OBJECT|IFUNC)$/ &&
-                  $6 ~ /^(GLOBAL|WEAK)$/ &&
-                  $8 != "UND" &&
-                  NF >= 9 {
-                    name = $9
+                  $4 ~ /^(FUNC|OBJECT|IFUNC)$/ &&
+                  $5 ~ /^(GLOBAL|WEAK)$/ &&
+                  $6 ~ /^(DEFAULT|PROTECTED)$/ &&
+                  $7 != "UND" &&
+                  NF >= 8 {
+                    name = $8
                     sub(/@.*/, "", name)
-                    print $5 ":" name
+                    print $4 ":" name
                   }
                 ' \
               | sort -u > "${out_file}"
