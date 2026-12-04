@@ -93,10 +93,11 @@ jobs:
           test -s out/std-libclang-cpp.so
           test -s out/cling-libclang-cpp.so
 
-      - name: Compare exported dynamic symbols
+      - name: Compare exported dynamic symbols and generate report
         run: |
           set -euo pipefail
           READELF="${NDK_HOME}/toolchains/llvm/prebuilt/${NDK_HOST}/bin/llvm-readelf"
+          REPORT="out/symbol_comparison_report.txt"
 
           extract_exported_syms() {
             local so_path="$1"
@@ -121,20 +122,57 @@ jobs:
           extract_exported_syms out/std-libclang-cpp.so out/std_syms.txt
           extract_exported_syms out/cling-libclang-cpp.so out/cling_syms.txt
 
-          echo "Standard exported symbols: $(wc -l < out/std_syms.txt)"
-          echo "Cling exported symbols:    $(wc -l < out/cling_syms.txt)"
-
           comm -23 out/std_syms.txt out/cling_syms.txt > out/missing_in_cling.txt
           comm -13 out/std_syms.txt out/cling_syms.txt > out/extra_in_cling.txt
 
-          echo "--- Missing in Cling libclang-cpp.so ---"
-          cat out/missing_in_cling.txt
+          STD_COUNT=$(wc -l < out/std_syms.txt)
+          CLING_COUNT=$(wc -l < out/cling_syms.txt)
+          MISSING_COUNT=$(wc -l < out/missing_in_cling.txt)
+          EXTRA_COUNT=$(wc -l < out/extra_in_cling.txt)
 
-          echo "--- Extra in Cling libclang-cpp.so ---"
-          head -n 50 out/extra_in_cling.txt
-          echo "Total extra symbols in Cling: $(wc -l < out/extra_in_cling.txt)"
+          {
+            echo "================================================================="
+            echo "  LIBCLANG-CPP DYNAMIC SYMBOL COMPATIBILITY REPORT"
+            echo "================================================================="
+            echo "Standard Toolchain URL : ${{ inputs.std_release_url }}"
+            echo "Cling Addon URL        : ${{ inputs.cling_release_url }}"
+            echo "Date (UTC)             : $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+            echo "-----------------------------------------------------------------"
+            echo "Standard exported symbols : ${STD_COUNT}"
+            echo "Cling exported symbols    : ${CLING_COUNT}"
+            echo "Missing in Cling          : ${MISSING_COUNT}"
+            echo "Extra in Cling            : ${EXTRA_COUNT}"
+            echo "================================================================="
+            echo ""
+            echo "--- [1] MISSING IN CLING (Present in Std, Absent in Cling) ---"
+            if [[ "${MISSING_COUNT}" -gt 0 ]]; then
+              cat out/missing_in_cling.txt
+            else
+              echo "(None - 100% compatible)"
+            fi
+            echo ""
+            echo "--- [2] EXTRA IN CLING (Present in Cling, Absent in Std) ---"
+            if [[ "${EXTRA_COUNT}" -gt 0 ]]; then
+              cat out/extra_in_cling.txt
+            else
+              echo "(None)"
+            fi
+          } > "${REPORT}"
+
+          cat "${REPORT}"
 
           if [[ -s out/missing_in_cling.txt ]]; then
-            echo "::error::Cling libclang-cpp.so is missing exported symbols present in standard libclang-cpp.so"
+            echo "::error::Cling libclang-cpp.so is missing ${MISSING_COUNT} exported symbols present in standard libclang-cpp.so"
             exit 1
           fi
+
+      - name: Upload symbol comparison report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: libclang-symbol-report
+          path: |
+            out/symbol_comparison_report.txt
+            out/missing_in_cling.txt
+            out/extra_in_cling.txt
+          if-no-files-found: warn
